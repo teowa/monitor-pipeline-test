@@ -2,7 +2,7 @@
 
 This directory creates an Azure Monitor pipeline group with the provided sample configuration and creates the supporting Azure resources for Arc, custom location, Log Analytics, data collection endpoint, custom tables, and data collection rules.
 
-The Arc-enabled Kubernetes cluster now follows the `azurerm_arc_kubernetes_cluster` provider acceptance test pattern: Terraform creates a Linux VM, copies the upstream helper files in [scripts/install_agent.sh.tftpl](scripts/install_agent.sh.tftpl), [scripts/install_agent.py](scripts/install_agent.py), and [scripts/kind.yaml](scripts/kind.yaml), bootstraps a local Kind cluster on the VM, and then installs the Arc agent from that host.
+The Arc-enabled Kubernetes cluster now follows the `azurerm_arc_kubernetes_cluster` provider acceptance test pattern: Terraform creates a Linux VM, copies the upstream helper files in [scripts/install_agent.sh.tftpl](scripts/install_agent.sh.tftpl), [scripts/install_agent.py](scripts/install_agent.py), and [scripts/kind.yaml](scripts/kind.yaml), bootstraps a local Kind cluster on the VM, and then installs the Arc agent from that host. These helper files are adapted from the official [`examples/arckubernetes`](https://github.com/hashicorp/terraform-provider-azurerm/tree/main/examples/arckubernetes) example in the `hashicorp/terraform-provider-azurerm` repository.
 
 ## What Terraform creates
 

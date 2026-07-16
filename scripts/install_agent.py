@@ -1,6 +1,8 @@
 # Copyright IBM Corp. 2014, 2025
 # SPDX-License-Identifier: MPL-2.0
 
+# Source: https://github.com/hashicorp/terraform-provider-azurerm/tree/main/examples/arckubernetes
+
 import argparse
 import json
 import logging as logger
