@@ -20,7 +20,7 @@ The Arc-enabled Kubernetes cluster now follows the `azurerm_arc_kubernetes_clust
 
 Only two Terraform inputs exist, both with defaults defined in [main.tf](main.tf):
 
-- `resource_name` (default `acctest-monitor-pipeline`)
+- `resource_name_prefix` (default `acctest-monitor-pipeline`)
 - `location` (default `eastus`)
 
 All other values are embedded in [main.tf](main.tf), including derived names for the resource group, Arc cluster, custom location, workspace, DCE, and DCRs.
@@ -35,4 +35,4 @@ terraform plan
 terraform apply
 ```
 
-Override `resource_name` or `location` with `-var` flags if the defaults don't suit your environment, e.g. `terraform apply -var="location=westus2"`.
+Override `resource_name_prefix` or `location` with `-var` flags if the defaults don't suit your environment, e.g. `terraform apply -var="resource_name_prefix=my-pipeline" -var="location=westus2"`.

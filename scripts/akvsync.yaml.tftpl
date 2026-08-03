@@ -1,0 +1,31 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ${service_account_name}
+  namespace: ${namespace}
+  labels:
+    azure.workload.identity/use: "true"
+  annotations:
+    azure.workload.identity/client-id: ${client_id}
+---
+apiVersion: secret-sync.x-k8s.io/v1alpha1
+kind: AKVSync
+metadata:
+  name: ${service_account_name}
+  namespace: ${namespace}
+spec:
+  clientID: ${client_id}
+  tenantID: ${tenant_id}
+  keyvaultName: ${keyvault_name}
+  serviceAccountName: ${service_account_name}
+  objects:
+    - kubernetesSecretName: akv-synced-client-ca
+      kubernetesSecretType: Opaque
+      mapping:
+        - secretInAKV: ${client_ca_secret}
+          dataKey: ca.pem
+    - kubernetesSecretName: akv-synced-tls-cert
+      kubernetesSecretType: Opaque
+      mapping:
+        - secretInAKV: ${tls_secret}
+          dataKey: tls.pem

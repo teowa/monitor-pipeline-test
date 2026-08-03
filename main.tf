@@ -26,6 +26,11 @@ terraform {
       source  = "hashicorp/random"
       version = "~> 3.6"
     }
+
+    null = {
+      source  = "hashicorp/null"
+      version = "~> 3.2"
+    }
   }
 }
 
@@ -41,8 +46,8 @@ variable "location" {
   default     = "eastus"
 }
 
-variable "resource_name" {
-  description = "Name of the Microsoft.Monitor/pipelineGroups resource."
+variable "resource_name_prefix" {
+  description = "Prefix used for resource names."
   type        = string
   default     = "acctest-monitor-pipeline"
 }
@@ -62,6 +67,12 @@ resource "random_password" "vm_admin" {
   override_special = "!#$%&*()-_=+[]{}<>:?"
 }
 
+resource "random_string" "resource_suffix" {
+  length  = 6
+  special = false
+  upper   = false
+}
+
 data "azurerm_client_config" "current" {}
 
 # Object ID of the Custom Locations RP service principal in this tenant. Used to
@@ -73,14 +84,15 @@ data "azuread_service_principal" "custom_locations" {
 }
 
 resource "azurerm_resource_group" "this" {
-  name     = "rg-${var.resource_name}"
+  name     = "rg-${local.resource_name}"
   location = var.location
 }
 
 locals {
+  resource_name             = "${var.resource_name_prefix}-${random_string.resource_suffix.result}"
   custom_location_namespace = "monitoring"
-  arc_cluster_name          = "${var.resource_name}-arc-cluster"
-  virtual_machine_name      = "vm-${var.resource_name}"
+  arc_cluster_name          = "${local.resource_name}-arc-cluster"
+  virtual_machine_name      = "vm-${local.resource_name}"
   vm_admin_username         = "adminuser"
   vm_working_dir            = "/home/adminuser"
   sse_service_account       = "ampipeline-akv-sa"
@@ -88,7 +100,7 @@ locals {
 
   dcr_definitions = {
     custom_table = {
-      name        = "dcr-${var.resource_name}-custom-table"
+      name        = "dcr-${local.resource_name}-custom-table"
       stream_name = "Custom-MyTableRawData_CL"
       table_name  = "MyTableRawData_CL"
       columns = [
@@ -98,7 +110,7 @@ locals {
       ]
     }
     otlp_custom_table = {
-      name        = "dcr-${var.resource_name}-otlp-custom"
+      name        = "dcr-${local.resource_name}-otlp-custom"
       stream_name = "Custom-OTLPTable_CL"
       table_name  = "OTLPTable_CL"
       columns = [
@@ -110,7 +122,7 @@ locals {
       ]
     }
     custom_cef_table = {
-      name        = "dcr-${var.resource_name}-cef-custom"
+      name        = "dcr-${local.resource_name}-cef-custom"
       stream_name = "Custom-CommonSecurityLogTable_CL"
       table_name  = "CommonSecurityLogTable_CL"
       columns = [
@@ -120,7 +132,7 @@ locals {
       ]
     }
     custom_syslog_table = {
-      name        = "dcr-${var.resource_name}-syslog-custom-managed"
+      name        = "dcr-${local.resource_name}-syslog-custom-managed"
       stream_name = "Custom-SyslogTable_CL"
       table_name  = "SyslogTable_CL"
       columns = [
@@ -130,7 +142,7 @@ locals {
       ]
     }
     secure_production = {
-      name        = "dcr-${var.resource_name}-secure-prod"
+      name        = "dcr-${local.resource_name}-secure-prod"
       stream_name = "Custom-SecureProductionLogs_CL"
       table_name  = "SecureProductionLogs_CL"
       columns = [
@@ -168,21 +180,21 @@ locals {
 }
 
 resource "azurerm_virtual_network" "this" {
-  name                = "vnet-${var.resource_name}"
+  name                = "vnet-${local.resource_name}"
   address_space       = ["10.0.0.0/16"]
   location            = azurerm_resource_group.this.location
   resource_group_name = azurerm_resource_group.this.name
 }
 
 resource "azurerm_subnet" "this" {
-  name                 = "subnet-${var.resource_name}"
+  name                 = "subnet-${local.resource_name}"
   resource_group_name  = azurerm_resource_group.this.name
   virtual_network_name = azurerm_virtual_network.this.name
   address_prefixes     = ["10.0.2.0/24"]
 }
 
 resource "azurerm_public_ip" "this" {
-  name                = "pip-${var.resource_name}"
+  name                = "pip-${local.resource_name}"
   location            = azurerm_resource_group.this.location
   resource_group_name = azurerm_resource_group.this.name
   allocation_method   = "Static"
@@ -193,7 +205,7 @@ resource "azurerm_public_ip" "this" {
 }
 
 resource "azurerm_network_interface" "this" {
-  name                = "nic-${var.resource_name}"
+  name                = "nic-${local.resource_name}"
   location            = azurerm_resource_group.this.location
   resource_group_name = azurerm_resource_group.this.name
 
@@ -206,7 +218,7 @@ resource "azurerm_network_interface" "this" {
 }
 
 resource "azurerm_network_security_group" "this" {
-  name                = "nsg-${var.resource_name}"
+  name                = "nsg-${local.resource_name}"
   location            = azurerm_resource_group.this.location
   resource_group_name = azurerm_resource_group.this.name
 
@@ -229,10 +241,16 @@ resource "azurerm_network_interface_security_group_association" "this" {
 }
 
 resource "azurerm_linux_virtual_machine" "this" {
-  name                            = local.virtual_machine_name
-  resource_group_name             = azurerm_resource_group.this.name
-  location                        = azurerm_resource_group.this.location
-  size                            = "Standard_D2_v3"
+  name                = local.virtual_machine_name
+  resource_group_name = azurerm_resource_group.this.name
+  location            = azurerm_resource_group.this.location
+  # D2_v3 (2 vCPU) is enough for the Arc agent alone, but once cert-manager +
+  # the pipeline controller + diagnostics + secret-store extensions are all
+  # installed, node CPU requests hit ~99% of the 2 vCPU allocatable and new
+  # diagnostics-operator/statefulset pods get stuck Pending, which makes the
+  # pipeline extension "Resources have not deployed within the timeout period
+  # of 5m0s". Bump to 4 vCPU for headroom.
+  size                            = "Standard_D4s_v3"
   admin_username                  = local.vm_admin_username
   admin_password                  = local.vm_admin_password
   provision_vm_agent              = false
@@ -348,14 +366,47 @@ resource "azapi_resource" "this" {
 # cert-manager (+ trust-manager) for Arc. Required by the pipeline controller's
 # dependent diagnostics extension, which creates cert-manager ClusterIssuer /
 # trust Bundle resources. Must be installed before the pipeline extension.
+#
+# Also runs the post-bootstrap cluster prerequisites needed before the
+# pipeline extension and pipeline group are created (via provisioners on this
+# resource, since it's first in the extension chain):
+#   - kubectl (kind ships none)
+#   - the "my-pv" PersistentVolume that service.persistence.persistentVolumeName
+#     references (must be created out-of-band per the pipeline docs; the
+#     generated PVC requests ReadWriteMany, so the PV must advertise it too)
+#   - the kube-apiserver service-account-issuer patched to the Arc OIDC issuer
+#     URL, required for workload identity federation (akv-mtls-config) to
+#     work on a self-managed cluster: https://azure.github.io/azure-workload-identity/docs/installation/self-managed-clusters.html
 resource "azurerm_arc_kubernetes_cluster_extension" "cert_manager" {
-  name           = "${var.resource_name}-certmanager-ext"
+  name           = "${local.resource_name}-certmanager-ext"
   cluster_id     = azapi_resource.this.id
   extension_type = "microsoft.certmanagement"
   release_train  = "preview"
 
   identity {
     type = "SystemAssigned"
+  }
+
+  connection {
+    type     = "ssh"
+    host     = azurerm_public_ip.this.ip_address
+    user     = local.vm_admin_username
+    password = local.vm_admin_password
+  }
+
+  provisioner "file" {
+    content = templatefile("${path.module}/scripts/configure_cluster_prereqs.sh.tftpl", {
+      working_dir     = local.vm_working_dir
+      oidc_issuer_url = azapi_resource.this.output.properties.oidcIssuerProfile.issuerUrl
+    })
+    destination = "${local.vm_working_dir}/configure_cluster_prereqs.sh"
+  }
+
+  provisioner "remote-exec" {
+    inline = [
+      "sudo sed -i 's/\\r$//' ${local.vm_working_dir}/configure_cluster_prereqs.sh",
+      "bash ${local.vm_working_dir}/configure_cluster_prereqs.sh",
+    ]
   }
 }
 
@@ -383,9 +434,9 @@ resource "azurerm_arc_kubernetes_cluster_extension" "this" {
 # ---------------------------------------------------------------------------
 
 resource "azurerm_key_vault" "this" {
-  name                      = substr(replace(lower("kv-${var.resource_name}"), "_", "-"), 0, 24)
-  location                  = var.location
-  resource_group_name       = azurerm_resource_group.this.name
+  name                       = "kv-${substr(replace(lower(var.resource_name_prefix), "_", "-"), 0, 14)}-${random_string.resource_suffix.result}"
+  location                   = var.location
+  resource_group_name        = azurerm_resource_group.this.name
   tenant_id                  = data.azurerm_client_config.current.tenant_id
   sku_name                   = "standard"
   rbac_authorization_enabled = true
@@ -437,7 +488,7 @@ resource "azurerm_key_vault_secret" "akv_tls_cert" {
 # User-assigned identity the SSE uses (via workload identity federation) to read
 # the vault.
 resource "azurerm_user_assigned_identity" "sse" {
-  name                = "id-${var.resource_name}-sse"
+  name                = "id-${local.resource_name}-sse"
   location            = var.location
   resource_group_name = azurerm_resource_group.this.name
 }
@@ -454,6 +505,143 @@ resource "azurerm_role_assignment" "sse_kv_secrets_user" {
   principal_id         = azurerm_user_assigned_identity.sse.principal_id
 }
 
+# ---------------------------------------------------------------------------
+# Plain (non-AKV) TLS material the pipeline's byoc-mtls-config and
+# server-only-tls-config tlsConfigurations expect to find as Kubernetes
+# secrets "client-ca-bundle", "pipeline-tls-cert" and "server-tls-cert" in the
+# "monitoring" namespace. Self-signed; only the schema/wiring is under test.
+# ---------------------------------------------------------------------------
+
+resource "tls_private_key" "client_ca" {
+  algorithm = "RSA"
+  rsa_bits  = 2048
+}
+
+resource "tls_self_signed_cert" "client_ca" {
+  private_key_pem       = tls_private_key.client_ca.private_key_pem
+  validity_period_hours = 87600
+  is_ca_certificate     = true
+  allowed_uses          = ["cert_signing", "key_encipherment", "digital_signature", "server_auth", "client_auth"]
+
+  subject {
+    common_name = "${local.resource_name}-client-ca"
+  }
+}
+
+resource "tls_private_key" "pipeline_tls" {
+  algorithm = "RSA"
+  rsa_bits  = 2048
+}
+
+resource "tls_self_signed_cert" "pipeline_tls" {
+  private_key_pem       = tls_private_key.pipeline_tls.private_key_pem
+  validity_period_hours = 87600
+  allowed_uses          = ["key_encipherment", "digital_signature", "server_auth", "client_auth"]
+
+  subject {
+    common_name = "${local.resource_name}-pipeline-tls"
+  }
+}
+
+resource "tls_private_key" "server_tls" {
+  algorithm = "RSA"
+  rsa_bits  = 2048
+}
+
+resource "tls_self_signed_cert" "server_tls" {
+  private_key_pem       = tls_private_key.server_tls.private_key_pem
+  validity_period_hours = 87600
+  allowed_uses          = ["key_encipherment", "digital_signature", "server_auth"]
+
+  subject {
+    common_name = "${local.resource_name}-server-tls"
+  }
+}
+
+# Creates the Kubernetes prerequisites the pipeline group's tlsConfigurations
+# and akv-mtls-config need, once the "monitoring" namespace (created by the
+# pipeline extension) and the SSE extension both exist. Reuses the same SSH
+# connection as the bootstrap VM provisioner.
+resource "null_resource" "cluster_secrets" {
+  connection {
+    type     = "ssh"
+    host     = azurerm_public_ip.this.ip_address
+    user     = local.vm_admin_username
+    password = local.vm_admin_password
+  }
+
+  provisioner "file" {
+    content     = tls_self_signed_cert.client_ca.cert_pem
+    destination = "${local.vm_working_dir}/client-ca.crt"
+  }
+
+  provisioner "file" {
+    content     = tls_self_signed_cert.pipeline_tls.cert_pem
+    destination = "${local.vm_working_dir}/pipeline-tls.crt"
+  }
+
+  provisioner "file" {
+    content     = tls_private_key.pipeline_tls.private_key_pem
+    destination = "${local.vm_working_dir}/pipeline-tls.key"
+  }
+
+  provisioner "file" {
+    content     = tls_self_signed_cert.server_tls.cert_pem
+    destination = "${local.vm_working_dir}/server-tls.crt"
+  }
+
+  provisioner "file" {
+    content     = tls_private_key.server_tls.private_key_pem
+    destination = "${local.vm_working_dir}/server-tls.key"
+  }
+
+  provisioner "file" {
+    content = templatefile("${path.module}/scripts/akvsync.yaml.tftpl", {
+      namespace            = local.custom_location_namespace
+      service_account_name = local.sse_service_account
+      client_id            = azurerm_user_assigned_identity.sse.client_id
+      tenant_id            = data.azurerm_client_config.current.tenant_id
+      keyvault_name        = azurerm_key_vault.this.name
+      client_ca_secret     = azurerm_key_vault_secret.akv_client_ca.name
+      tls_secret           = azurerm_key_vault_secret.akv_tls_cert.name
+    })
+    destination = "${local.vm_working_dir}/akvsync.yaml"
+  }
+
+  provisioner "remote-exec" {
+    inline = [
+      "export KUBECONFIG=${local.vm_working_dir}/kind-config",
+      "export PATH=\"$HOME/go/bin:$PATH\"",
+      # The cert-manager extension's default ClusterIssuers
+      # (arc-amp-root-ca-cluster-issuer / arc-amp-client-root-ca-cluster-issuer)
+      # reference "*-current"-suffixed CA secrets that nothing ever creates
+      # automatically, leaving them permanently stuck (`ErrGetKeyPair: secrets
+      # "arc-amp-root-ca-current" not found`), which in turn leaves the
+      # pipeline's own Certificate stuck "Issuing" forever and the
+      # pipelineGroups ARM resource stuck at provisioningState "Creating"
+      # (retrying, but never succeeding, however long the timeout is). Fix by
+      # aliasing the actual issued CA secrets to the "-current" names the
+      # issuers expect.
+      "kubectl wait --for=condition=Ready certificate/arc-amp-root-ca -n cert-manager --timeout=180s",
+      "kubectl wait --for=condition=Ready certificate/arc-amp-client-root-ca -n cert-manager --timeout=180s",
+      "for pair in 'arc-amp-root-ca arc-amp-root-ca-current' 'arc-amp-client-root-ca arc-amp-client-root-ca-current'; do set -- $pair; kubectl get secret -n cert-manager \"$1\" -o json | python3 -c \"import json,sys; d=json.load(sys.stdin); d['metadata']={'name':'$2','namespace':'cert-manager'}; print(json.dumps(d))\" | kubectl apply -f -; done",
+      "kubectl create namespace ${local.custom_location_namespace} --dry-run=client -o yaml | kubectl apply -f -",
+      "kubectl create secret generic client-ca-bundle -n ${local.custom_location_namespace} --from-file=ca.crt=${local.vm_working_dir}/client-ca.crt --dry-run=client -o yaml | kubectl apply -f -",
+      "kubectl create secret tls pipeline-tls-cert -n ${local.custom_location_namespace} --cert=${local.vm_working_dir}/pipeline-tls.crt --key=${local.vm_working_dir}/pipeline-tls.key --dry-run=client -o yaml | kubectl apply -f -",
+      "kubectl create secret tls server-tls-cert -n ${local.custom_location_namespace} --cert=${local.vm_working_dir}/server-tls.crt --key=${local.vm_working_dir}/server-tls.key --dry-run=client -o yaml | kubectl apply -f -",
+      "kubectl apply -f ${local.vm_working_dir}/akvsync.yaml",
+    ]
+  }
+
+  depends_on = [
+    azurerm_arc_kubernetes_cluster_extension.this,
+    azurerm_arc_kubernetes_cluster_extension.secret_store,
+    azurerm_key_vault_secret.akv_client_ca,
+    azurerm_key_vault_secret.akv_tls_cert,
+    azurerm_federated_identity_credential.sse,
+  ]
+}
+
 # Enable the OIDC issuer + workload identity on the connected cluster (folded
 # into the azapi_resource.this body above). The running Arc agent reconciles
 # this and provisions the issuer URL / JWKS.
@@ -461,7 +649,7 @@ resource "azurerm_role_assignment" "sse_kv_secrets_user" {
 # Federate the SSE user-assigned identity to the k8s service account that the
 # SecretSync/SecretProviderClass run as, via the cluster's OIDC issuer.
 resource "azurerm_federated_identity_credential" "sse" {
-  name                      = "fic-${var.resource_name}-sse"
+  name                      = "fic-${local.resource_name}-sse"
   user_assigned_identity_id = azurerm_user_assigned_identity.sse.id
   audience                  = ["api://AzureADTokenExchange"]
   issuer                    = azapi_resource.this.output.properties.oidcIssuerProfile.issuerUrl
@@ -482,7 +670,7 @@ resource "azurerm_arc_kubernetes_cluster_extension" "secret_store" {
 }
 
 resource "azurerm_log_analytics_workspace" "this" {
-  name                       = substr(replace("law-${var.resource_name}", "_", "-"), 0, 63)
+  name                       = substr(replace("law-${local.resource_name}", "_", "-"), 0, 63)
   location                   = var.location
   resource_group_name        = azurerm_resource_group.this.name
   sku                        = "PerGB2018"
@@ -526,10 +714,10 @@ resource "azapi_resource" "custom_tables" {
 }
 
 resource "azurerm_monitor_data_collection_endpoint" "this" {
-  name                = substr(replace("dce-${var.resource_name}", "_", "-"), 0, 63)
+  name                = substr(replace("dce-${local.resource_name}", "_", "-"), 0, 63)
   resource_group_name = azurerm_resource_group.this.name
   location            = var.location
-  description         = "Logs ingestion endpoint for ${var.resource_name}"
+  description         = "Logs ingestion endpoint for ${local.resource_name}"
 
   lifecycle {
     create_before_destroy = true
@@ -593,19 +781,19 @@ resource "azapi_resource" "exporters" {
 }
 
 resource "azurerm_extended_location_custom_location" "this" {
-  name                  = "cl-${var.resource_name}"
+  name                  = "cl-${local.resource_name}"
   resource_group_name   = azurerm_resource_group.this.name
   location              = var.location
   namespace             = local.custom_location_namespace
   cluster_extension_ids = [azurerm_arc_kubernetes_cluster_extension.this.id]
   host_resource_id      = azapi_resource.this.id
-  display_name          = title(replace(var.resource_name, "-", " "))
+  display_name          = title(replace(local.resource_name, "-", " "))
 }
 
 resource "azapi_resource" "pipeline_group" {
   type      = "Microsoft.Monitor/pipelineGroups@2026-04-01"
   parent_id = azurerm_resource_group.this.id
-  name      = var.resource_name
+  name      = local.resource_name
   location  = var.location
 
   timeouts {
@@ -613,6 +801,8 @@ resource "azapi_resource" "pipeline_group" {
     update = "2h"
     delete = "1h"
   }
+
+  depends_on = [null_resource.cluster_secrets]
 
   body = {
     extendedLocation = {
@@ -830,7 +1020,13 @@ resource "azapi_resource" "pipeline_group" {
           type             = "OTLP"
         },
       ]
-      replicas = 3
+      # maxInstancesPerHost = 1 (in executionPlacement.distribution above)
+      # enforces one replica per node via pod anti-affinity. This test
+      # cluster is a single-node kind cluster, so replicas beyond 1 can never
+      # schedule and stay Pending forever (documented common issue, fix is to
+      # reduce replicas to the number of eligible nodes):
+      # https://github.com/MicrosoftDocs/azure-monitor-docs/blob/main/articles/azure-monitor/data-collection/pipeline-pod-placement.md#common-issues
+      replicas = 1
       service = {
         persistence = {
           persistentVolumeName = "my-pv"
