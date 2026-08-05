@@ -31,6 +31,7 @@ terraform {
       source  = "hashicorp/null"
       version = "~> 3.2"
     }
+
   }
 }
 
@@ -50,21 +51,6 @@ variable "resource_name_prefix" {
   description = "Prefix used for resource names."
   type        = string
   default     = "acctest-monitor-pipeline"
-}
-
-variable "vm_admin_password" {
-  description = "Admin password for the bootstrap VM, matching the Arc Kubernetes acceptance test access pattern. If left unset, a random password is generated."
-  type        = string
-  sensitive   = true
-  default     = null
-}
-
-# Generated only when var.vm_admin_password is not supplied.
-resource "random_password" "vm_admin" {
-  count            = var.vm_admin_password == null ? 1 : 0
-  length           = 20
-  special          = true
-  override_special = "!#$%&*()-_=+[]{}<>:?"
 }
 
 resource "random_string" "resource_suffix" {
@@ -92,11 +78,9 @@ locals {
   resource_name             = "${var.resource_name_prefix}-${random_string.resource_suffix.result}"
   custom_location_namespace = "monitoring"
   arc_cluster_name          = "${local.resource_name}-arc-cluster"
-  virtual_machine_name      = "vm-${local.resource_name}"
-  vm_admin_username         = "adminuser"
-  vm_working_dir            = "/home/adminuser"
+  aks_cluster_name          = "aks-${local.resource_name}"
+  kubeconfig_path           = "${path.module}/.terraform/${local.resource_name}-kubeconfig"
   sse_service_account       = "ampipeline-akv-sa"
-  vm_admin_password         = coalesce(var.vm_admin_password, try(random_password.vm_admin[0].result, null))
 
   dcr_definitions = {
     custom_table = {
@@ -179,96 +163,50 @@ locals {
   arc_agent_public_key_pkcs1    = substr(local.arc_agent_public_key_spki_b64, 32, -1)
 }
 
-resource "azurerm_virtual_network" "this" {
-  name                = "vnet-${local.resource_name}"
-  address_space       = ["10.0.0.0/16"]
-  location            = azurerm_resource_group.this.location
-  resource_group_name = azurerm_resource_group.this.name
-}
-
-resource "azurerm_subnet" "this" {
-  name                 = "subnet-${local.resource_name}"
-  resource_group_name  = azurerm_resource_group.this.name
-  virtual_network_name = azurerm_virtual_network.this.name
-  address_prefixes     = ["10.0.2.0/24"]
-}
-
-resource "azurerm_public_ip" "this" {
-  name                = "pip-${local.resource_name}"
-  location            = azurerm_resource_group.this.location
-  resource_group_name = azurerm_resource_group.this.name
-  allocation_method   = "Static"
-  # Max allowed value, to prevent the long-lived SSH connection used by the
-  # remote-exec provisioner (e.g. during "helm upgrade --install --wait") from
-  # being dropped by Azure's TCP idle disconnect while helm silently waits.
-  idle_timeout_in_minutes = 30
-}
-
-resource "azurerm_network_interface" "this" {
-  name                = "nic-${local.resource_name}"
-  location            = azurerm_resource_group.this.location
-  resource_group_name = azurerm_resource_group.this.name
-
-  ip_configuration {
-    name                          = "internal"
-    subnet_id                     = azurerm_subnet.this.id
-    private_ip_address_allocation = "Dynamic"
-    public_ip_address_id          = azurerm_public_ip.this.id
-  }
-}
-
-resource "azurerm_network_security_group" "this" {
-  name                = "nsg-${local.resource_name}"
-  location            = azurerm_resource_group.this.location
-  resource_group_name = azurerm_resource_group.this.name
-
-  security_rule {
-    name                       = "SSH"
-    priority                   = 1001
-    direction                  = "Inbound"
-    access                     = "Allow"
-    protocol                   = "Tcp"
-    source_port_range          = "*"
-    destination_port_range     = "22"
-    source_address_prefix      = "*"
-    destination_address_prefix = "*"
-  }
-}
-
-resource "azurerm_network_interface_security_group_association" "this" {
-  network_interface_id      = azurerm_network_interface.this.id
-  network_security_group_id = azurerm_network_security_group.this.id
-}
-
-resource "azurerm_linux_virtual_machine" "this" {
-  name                = local.virtual_machine_name
+resource "azurerm_kubernetes_cluster" "this" {
+  name                = local.aks_cluster_name
   resource_group_name = azurerm_resource_group.this.name
   location            = azurerm_resource_group.this.location
-  # D2_v3 (2 vCPU) is enough for the Arc agent alone, but once cert-manager +
-  # the pipeline controller + diagnostics + secret-store extensions are all
-  # installed, node CPU requests hit ~99% of the 2 vCPU allocatable and new
-  # diagnostics-operator/statefulset pods get stuck Pending, which makes the
-  # pipeline extension "Resources have not deployed within the timeout period
-  # of 5m0s". Bump to 4 vCPU for headroom.
-  size                            = "Standard_D4s_v3"
-  admin_username                  = local.vm_admin_username
-  admin_password                  = local.vm_admin_password
-  provision_vm_agent              = false
-  allow_extension_operations      = false
-  disable_password_authentication = false
-  network_interface_ids           = [azurerm_network_interface.this.id]
+  dns_prefix          = substr(replace(local.aks_cluster_name, "_", "-"), 0, 54)
 
-  os_disk {
-    caching              = "ReadWrite"
-    storage_account_type = "Standard_LRS"
+  local_account_disabled            = false
+  oidc_issuer_enabled               = true
+  workload_identity_enabled         = true
+  role_based_access_control_enabled = true
+
+  default_node_pool {
+    name       = "system"
+    node_count = 1
+    vm_size    = "Standard_D4s_v3"
   }
 
-  source_image_reference {
-    publisher = "Canonical"
-    offer     = "0001-com-ubuntu-server-jammy"
-    sku       = "22_04-lts"
-    version   = "latest"
+  identity {
+    type = "SystemAssigned"
   }
+
+  lifecycle {
+    ignore_changes = [default_node_pool[0].upgrade_settings]
+  }
+
+  provisioner "local-exec" {
+    command = "az aks get-credentials --admin --overwrite-existing --file ${local.kubeconfig_path} --resource-group ${azurerm_resource_group.this.name} --name ${azurerm_kubernetes_cluster.this.name}"
+  }
+
+  tags = local.tags
+}
+
+resource "azurerm_storage_account" "pipeline" {
+  name                     = "stamp${random_string.resource_suffix.result}"
+  resource_group_name      = azurerm_resource_group.this.name
+  location                 = azurerm_resource_group.this.location
+  account_tier             = "Standard"
+  account_replication_type = "LRS"
+}
+
+resource "azurerm_storage_share" "pipeline" {
+  name               = "pipeline"
+  storage_account_id = azurerm_storage_account.pipeline.id
+  quota              = 5
 }
 
 resource "azapi_resource" "this" {
@@ -285,8 +223,8 @@ resource "azapi_resource" "this" {
     properties = {
       agentPublicKeyCertificate = local.arc_agent_public_key_pkcs1
       # Match the agent-reported values so azapi doesn't churn/re-detect them.
-      distribution   = "generic"
-      infrastructure = "generic"
+      distribution   = "aks"
+      infrastructure = "azure"
       # Enable workload identity federation so the Key Vault Secret Store
       # extension can authenticate to Azure Key Vault (declarative equivalent of
       # `az connectedk8s connect --enable-oidc-issuer --enable-workload-identity`).
@@ -314,69 +252,28 @@ resource "azapi_resource" "this" {
     create = "2h"
   }
 
-  connection {
-    type     = "ssh"
-    host     = azurerm_public_ip.this.ip_address
-    user     = local.vm_admin_username
-    password = local.vm_admin_password
+  lifecycle {
+    replace_triggered_by = [azurerm_kubernetes_cluster.this.id]
   }
 
-  provisioner "file" {
-    content = templatefile("${path.module}/scripts/install_agent.sh.tftpl", {
-      subscription_id      = data.azurerm_client_config.current.subscription_id
-      resource_group_name  = azurerm_resource_group.this.name
-      cluster_name         = local.arc_cluster_name
-      location             = azurerm_resource_group.this.location
-      tenant_id            = data.azurerm_client_config.current.tenant_id
-      working_dir          = local.vm_working_dir
-      custom_locations_oid = data.azuread_service_principal.custom_locations.object_id
-    })
-    destination = "${local.vm_working_dir}/install_agent.sh"
+  provisioner "local-exec" {
+    command = "python3 ${path.module}/scripts/install_agent.py --subscriptionId ${data.azurerm_client_config.current.subscription_id} --resourceGroupName ${azurerm_resource_group.this.name} --clusterName ${local.arc_cluster_name} --location ${azurerm_resource_group.this.location} --tenantId ${data.azurerm_client_config.current.tenant_id} --privatePemEnvironmentVariable ARC_PRIVATE_PEM --customLocationsOid ${data.azuread_service_principal.custom_locations.object_id}"
+
+    environment = {
+      KUBECONFIG      = local.kubeconfig_path
+      ARC_PRIVATE_PEM = tls_private_key.arc_agent.private_key_pem
+    }
   }
 
-  provisioner "file" {
-    source      = "${path.module}/scripts/install_agent.py"
-    destination = "${local.vm_working_dir}/install_agent.py"
-  }
-
-  provisioner "file" {
-    source      = "${path.module}/scripts/kind.yaml"
-    destination = "${local.vm_working_dir}/kind.yaml"
-  }
-
-  provisioner "file" {
-    content     = tls_private_key.arc_agent.private_key_pem
-    destination = "${local.vm_working_dir}/private.pem"
-  }
-
-  provisioner "remote-exec" {
-    inline = [
-      "sudo sed -i 's/\\r$//' ${local.vm_working_dir}/install_agent.sh",
-      "sudo chmod +x ${local.vm_working_dir}/install_agent.sh",
-      "bash ${local.vm_working_dir}/install_agent.sh > ${local.vm_working_dir}/agent_log",
-    ]
-  }
-
-  depends_on = [
-    azurerm_linux_virtual_machine.this,
-    azurerm_network_interface_security_group_association.this,
-  ]
+  depends_on = [azurerm_kubernetes_cluster.this]
 }
 
 # cert-manager (+ trust-manager) for Arc. Required by the pipeline controller's
 # dependent diagnostics extension, which creates cert-manager ClusterIssuer /
 # trust Bundle resources. Must be installed before the pipeline extension.
 #
-# Also runs the post-bootstrap cluster prerequisites needed before the
-# pipeline extension and pipeline group are created (via provisioners on this
-# resource, since it's first in the extension chain):
-#   - kubectl (kind ships none)
-#   - the "my-pv" PersistentVolume that service.persistence.persistentVolumeName
-#     references (must be created out-of-band per the pipeline docs; the
-#     generated PVC requests ReadWriteMany, so the PV must advertise it too)
-#   - the kube-apiserver service-account-issuer patched to the Arc OIDC issuer
-#     URL, required for workload identity federation (akv-mtls-config) to
-#     work on a self-managed cluster: https://azure.github.io/azure-workload-identity/docs/installation/self-managed-clusters.html
+# Also creates the Azure Files-backed "my-pv" PersistentVolume required by the
+# pipeline service. AKS provides its OIDC issuer and workload identity natively.
 resource "azurerm_arc_kubernetes_cluster_extension" "cert_manager" {
   name           = "${local.resource_name}-certmanager-ext"
   cluster_id     = azapi_resource.this.id
@@ -387,26 +284,17 @@ resource "azurerm_arc_kubernetes_cluster_extension" "cert_manager" {
     type = "SystemAssigned"
   }
 
-  connection {
-    type     = "ssh"
-    host     = azurerm_public_ip.this.ip_address
-    user     = local.vm_admin_username
-    password = local.vm_admin_password
-  }
+  provisioner "local-exec" {
+    command = "bash ${path.module}/scripts/configure_cluster_prereqs.sh.tftpl"
 
-  provisioner "file" {
-    content = templatefile("${path.module}/scripts/configure_cluster_prereqs.sh.tftpl", {
-      working_dir     = local.vm_working_dir
-      oidc_issuer_url = azapi_resource.this.output.properties.oidcIssuerProfile.issuerUrl
-    })
-    destination = "${local.vm_working_dir}/configure_cluster_prereqs.sh"
-  }
-
-  provisioner "remote-exec" {
-    inline = [
-      "sudo sed -i 's/\\r$//' ${local.vm_working_dir}/configure_cluster_prereqs.sh",
-      "bash ${local.vm_working_dir}/configure_cluster_prereqs.sh",
-    ]
+    environment = {
+      KUBECONFIG          = local.kubeconfig_path
+      PIPELINE_NAMESPACE  = local.custom_location_namespace
+      RESOURCE_GROUP      = azurerm_resource_group.this.name
+      STORAGE_ACCOUNT     = azurerm_storage_account.pipeline.name
+      STORAGE_ACCOUNT_KEY = azurerm_storage_account.pipeline.primary_access_key
+      STORAGE_SHARE       = azurerm_storage_share.pipeline.name
+    }
   }
 }
 
@@ -559,78 +447,46 @@ resource "tls_self_signed_cert" "server_tls" {
 }
 
 # Creates the Kubernetes prerequisites the pipeline group's tlsConfigurations
-# and akv-mtls-config need, once the "monitoring" namespace (created by the
-# pipeline extension) and the SSE extension both exist. Reuses the same SSH
-# connection as the bootstrap VM provisioner.
+# and akv-mtls-config need once the pipeline and SSE extensions exist.
 resource "null_resource" "cluster_secrets" {
-  connection {
-    type     = "ssh"
-    host     = azurerm_public_ip.this.ip_address
-    user     = local.vm_admin_username
-    password = local.vm_admin_password
+  triggers = {
+    cluster_id = azurerm_kubernetes_cluster.this.id
   }
 
-  provisioner "file" {
-    content     = tls_self_signed_cert.client_ca.cert_pem
-    destination = "${local.vm_working_dir}/client-ca.crt"
-  }
+  provisioner "local-exec" {
+    command = <<-EOT
+      set -e
+      kubectl wait --for=condition=Ready certificate/arc-amp-root-ca -n cert-manager --timeout=180s
+      kubectl wait --for=condition=Ready certificate/arc-amp-client-root-ca -n cert-manager --timeout=180s
+      for pair in 'arc-amp-root-ca arc-amp-root-ca-current' 'arc-amp-client-root-ca arc-amp-client-root-ca-current'; do
+        set -- $pair
+        kubectl get secret -n cert-manager "$1" -o json | python3 -c "import json,sys; data=json.load(sys.stdin); data['metadata']={'name':'$2','namespace':'cert-manager'}; print(json.dumps(data))" | kubectl apply -f -
+      done
+      kubectl create namespace "$PIPELINE_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+      kubectl create secret generic client-ca-bundle -n "$PIPELINE_NAMESPACE" --from-literal=ca.crt="$CLIENT_CA" --dry-run=client -o yaml | kubectl apply -f -
+      kubectl create secret generic pipeline-tls-cert -n "$PIPELINE_NAMESPACE" --from-literal=tls.crt="$PIPELINE_TLS_CERT" --from-literal=tls.key="$PIPELINE_TLS_KEY" --dry-run=client -o yaml | kubectl apply -f -
+      kubectl create secret generic server-tls-cert -n "$PIPELINE_NAMESPACE" --from-literal=tls.crt="$SERVER_TLS_CERT" --from-literal=tls.key="$SERVER_TLS_KEY" --dry-run=client -o yaml | kubectl apply -f -
+      printf '%s' "$AKVSYNC_YAML" | kubectl apply -f -
+    EOT
 
-  provisioner "file" {
-    content     = tls_self_signed_cert.pipeline_tls.cert_pem
-    destination = "${local.vm_working_dir}/pipeline-tls.crt"
-  }
-
-  provisioner "file" {
-    content     = tls_private_key.pipeline_tls.private_key_pem
-    destination = "${local.vm_working_dir}/pipeline-tls.key"
-  }
-
-  provisioner "file" {
-    content     = tls_self_signed_cert.server_tls.cert_pem
-    destination = "${local.vm_working_dir}/server-tls.crt"
-  }
-
-  provisioner "file" {
-    content     = tls_private_key.server_tls.private_key_pem
-    destination = "${local.vm_working_dir}/server-tls.key"
-  }
-
-  provisioner "file" {
-    content = templatefile("${path.module}/scripts/akvsync.yaml.tftpl", {
-      namespace            = local.custom_location_namespace
-      service_account_name = local.sse_service_account
-      client_id            = azurerm_user_assigned_identity.sse.client_id
-      tenant_id            = data.azurerm_client_config.current.tenant_id
-      keyvault_name        = azurerm_key_vault.this.name
-      client_ca_secret     = azurerm_key_vault_secret.akv_client_ca.name
-      tls_secret           = azurerm_key_vault_secret.akv_tls_cert.name
-    })
-    destination = "${local.vm_working_dir}/akvsync.yaml"
-  }
-
-  provisioner "remote-exec" {
-    inline = [
-      "export KUBECONFIG=${local.vm_working_dir}/kind-config",
-      "export PATH=\"$HOME/go/bin:$PATH\"",
-      # The cert-manager extension's default ClusterIssuers
-      # (arc-amp-root-ca-cluster-issuer / arc-amp-client-root-ca-cluster-issuer)
-      # reference "*-current"-suffixed CA secrets that nothing ever creates
-      # automatically, leaving them permanently stuck (`ErrGetKeyPair: secrets
-      # "arc-amp-root-ca-current" not found`), which in turn leaves the
-      # pipeline's own Certificate stuck "Issuing" forever and the
-      # pipelineGroups ARM resource stuck at provisioningState "Creating"
-      # (retrying, but never succeeding, however long the timeout is). Fix by
-      # aliasing the actual issued CA secrets to the "-current" names the
-      # issuers expect.
-      "kubectl wait --for=condition=Ready certificate/arc-amp-root-ca -n cert-manager --timeout=180s",
-      "kubectl wait --for=condition=Ready certificate/arc-amp-client-root-ca -n cert-manager --timeout=180s",
-      "for pair in 'arc-amp-root-ca arc-amp-root-ca-current' 'arc-amp-client-root-ca arc-amp-client-root-ca-current'; do set -- $pair; kubectl get secret -n cert-manager \"$1\" -o json | python3 -c \"import json,sys; d=json.load(sys.stdin); d['metadata']={'name':'$2','namespace':'cert-manager'}; print(json.dumps(d))\" | kubectl apply -f -; done",
-      "kubectl create namespace ${local.custom_location_namespace} --dry-run=client -o yaml | kubectl apply -f -",
-      "kubectl create secret generic client-ca-bundle -n ${local.custom_location_namespace} --from-file=ca.crt=${local.vm_working_dir}/client-ca.crt --dry-run=client -o yaml | kubectl apply -f -",
-      "kubectl create secret tls pipeline-tls-cert -n ${local.custom_location_namespace} --cert=${local.vm_working_dir}/pipeline-tls.crt --key=${local.vm_working_dir}/pipeline-tls.key --dry-run=client -o yaml | kubectl apply -f -",
-      "kubectl create secret tls server-tls-cert -n ${local.custom_location_namespace} --cert=${local.vm_working_dir}/server-tls.crt --key=${local.vm_working_dir}/server-tls.key --dry-run=client -o yaml | kubectl apply -f -",
-      "kubectl apply -f ${local.vm_working_dir}/akvsync.yaml",
-    ]
+    environment = {
+      KUBECONFIG         = local.kubeconfig_path
+      PIPELINE_NAMESPACE = local.custom_location_namespace
+      CLIENT_CA          = tls_self_signed_cert.client_ca.cert_pem
+      PIPELINE_TLS_CERT  = tls_self_signed_cert.pipeline_tls.cert_pem
+      PIPELINE_TLS_KEY   = tls_private_key.pipeline_tls.private_key_pem
+      SERVER_TLS_CERT    = tls_self_signed_cert.server_tls.cert_pem
+      SERVER_TLS_KEY     = tls_private_key.server_tls.private_key_pem
+      AKVSYNC_YAML = templatefile("${path.module}/scripts/akvsync.yaml.tftpl", {
+        namespace            = local.custom_location_namespace
+        service_account_name = local.sse_service_account
+        client_id            = azurerm_user_assigned_identity.sse.client_id
+        tenant_id            = data.azurerm_client_config.current.tenant_id
+        keyvault_name        = azurerm_key_vault.this.name
+        client_ca_secret     = azurerm_key_vault_secret.akv_client_ca.name
+        tls_secret           = azurerm_key_vault_secret.akv_tls_cert.name
+      })
+    }
   }
 
   depends_on = [
@@ -642,17 +498,13 @@ resource "null_resource" "cluster_secrets" {
   ]
 }
 
-# Enable the OIDC issuer + workload identity on the connected cluster (folded
-# into the azapi_resource.this body above). The running Arc agent reconciles
-# this and provisions the issuer URL / JWKS.
-
 # Federate the SSE user-assigned identity to the k8s service account that the
-# SecretSync/SecretProviderClass run as, via the cluster's OIDC issuer.
+# SecretSync/SecretProviderClass run as, via AKS's native OIDC issuer.
 resource "azurerm_federated_identity_credential" "sse" {
   name                      = "fic-${local.resource_name}-sse"
   user_assigned_identity_id = azurerm_user_assigned_identity.sse.id
   audience                  = ["api://AzureADTokenExchange"]
-  issuer                    = azapi_resource.this.output.properties.oidcIssuerProfile.issuerUrl
+  issuer                    = azurerm_kubernetes_cluster.this.oidc_issuer_url
   subject                   = "system:serviceaccount:${local.custom_location_namespace}:${local.sse_service_account}"
 }
 
@@ -788,6 +640,7 @@ resource "azurerm_extended_location_custom_location" "this" {
   cluster_extension_ids = [azurerm_arc_kubernetes_cluster_extension.this.id]
   host_resource_id      = azapi_resource.this.id
   display_name          = title(replace(local.resource_name, "-", " "))
+
 }
 
 resource "azapi_resource" "pipeline_group" {
@@ -1022,7 +875,7 @@ resource "azapi_resource" "pipeline_group" {
       ]
       # maxInstancesPerHost = 1 (in executionPlacement.distribution above)
       # enforces one replica per node via pod anti-affinity. This test
-      # cluster is a single-node kind cluster, so replicas beyond 1 can never
+      # cluster currently has one AKS node, so replicas beyond 1 can never
       # schedule and stay Pending forever (documented common issue, fix is to
       # reduce replicas to the number of eligible nodes):
       # https://github.com/MicrosoftDocs/azure-monitor-docs/blob/main/articles/azure-monitor/data-collection/pipeline-pod-placement.md#common-issues

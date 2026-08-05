@@ -219,7 +219,9 @@ def install_agent():
     parser.add_argument('--clusterName', type=str, required=True)
     parser.add_argument('--location', type=str, required=True)
     parser.add_argument('--tenantId', type=str, required=True)
-    parser.add_argument('--privatePem', type=str, required=True)
+    private_key_source = parser.add_mutually_exclusive_group(required=True)
+    private_key_source.add_argument('--privatePem', type=str)
+    private_key_source.add_argument('--privatePemEnvironmentVariable', type=str)
     parser.add_argument('--customLocationsOid', type=str, required=False, default='')
 
     try:
@@ -227,11 +229,14 @@ def install_agent():
     except Exception as e:
         raise Exception("Failed to parse arguments." + str(e))
 
-    try:
-        with open(args.privatePem, "r") as f:
-            privateKey = f.read()
-    except Exception as e:
-        raise Exception("Failed to get private key." + str(e))
+    if args.privatePemEnvironmentVariable:
+        privateKey = os.environ[args.privatePemEnvironmentVariable]
+    else:
+        try:
+            with open(args.privatePem, "r") as f:
+                privateKey = f.read()
+        except Exception as e:
+            raise Exception("Failed to get private key." + str(e))
 
     # Install helm client
     helm_client_location = install_helm_client()
@@ -245,8 +250,8 @@ def install_agent():
 
     helm_install_release(chart_path,
                          args.subscriptionId,
-                         "generic",
-                         "generic",
+                         "aks",
+                         "azure",
                          args.resourceGroupName,
                          args.clusterName,
                          args.location,

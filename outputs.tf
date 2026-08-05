@@ -13,9 +13,9 @@ output "arc_cluster_id" {
   value       = azapi_resource.this.id
 }
 
-output "arc_bootstrap_vm_public_ip" {
-  description = "Public IP of the Linux VM used to bootstrap the Kind cluster and Arc agent installation."
-  value       = azurerm_public_ip.this.ip_address
+output "aks_cluster_id" {
+  description = "Resource ID of the AKS cluster underlying the Arc-connected cluster."
+  value       = azurerm_kubernetes_cluster.this.id
 }
 
 output "log_analytics_workspace_id" {

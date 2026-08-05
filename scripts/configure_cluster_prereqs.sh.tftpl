@@ -1,28 +1,15 @@
 #!/bin/bash
 
-# Post-bootstrap cluster prerequisites needed before the pipeline extension
-# and pipeline group are created:
-#   - kubectl (kind ships none)
-#   - the "my-pv" PersistentVolume that service.persistence.persistentVolumeName
-#     references (must be created out-of-band per the pipeline docs; the
-#     generated PVC requests ReadWriteMany, so the PV must advertise it too)
-#   - the kube-apiserver service-account-issuer patched to the Arc OIDC issuer
-#     URL, required for workload identity federation (akv-mtls-config) to
-#     work on a self-managed cluster:
-#     https://azure.github.io/azure-workload-identity/docs/installation/self-managed-clusters.html
-
 set -e
 
-export KUBECONFIG="${working_dir}/kind-config"
-mkdir -p "$HOME/go/bin"
-export PATH="$HOME/go/bin:$PATH"
+kubectl create namespace "$PIPELINE_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+kubectl create secret generic azure-file-secret \
+  --namespace "$PIPELINE_NAMESPACE" \
+  --from-literal=azurestorageaccountname="$STORAGE_ACCOUNT" \
+  --from-literal=azurestorageaccountkey="$STORAGE_ACCOUNT_KEY" \
+  --dry-run=client -o yaml | kubectl apply -f -
 
-command -v kubectl >/dev/null || (
-  curl -sL -o "$HOME/go/bin/kubectl" "https://dl.k8s.io/release/$(curl -sL https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
-  chmod +x "$HOME/go/bin/kubectl"
-)
-
-kubectl apply -f - <<'PVEOF'
+cat <<PVEOF | kubectl apply -f -
 apiVersion: v1
 kind: PersistentVolume
 metadata:
@@ -32,23 +19,25 @@ spec:
     storage: 5Gi
   accessModes:
     - ReadWriteMany
-  hostPath:
-    path: /mnt/my-pv
   persistentVolumeReclaimPolicy: Retain
+  storageClassName: azurefile-csi
+  mountOptions:
+    - dir_mode=0777
+    - file_mode=0777
+    - uid=0
+    - gid=0
+    - mfsymlinks
+    - cache=strict
+    - nosharesock
+  csi:
+    driver: file.csi.azure.com
+    readOnly: false
+    volumeHandle: "$RESOURCE_GROUP#$STORAGE_ACCOUNT#$STORAGE_SHARE"
+    volumeAttributes:
+      secretName: azure-file-secret
+      secretNamespace: "$PIPELINE_NAMESPACE"
+      shareName: "$STORAGE_SHARE"
+    nodeStageSecretRef:
+      name: azure-file-secret
+      namespace: "$PIPELINE_NAMESPACE"
 PVEOF
-
-sudo docker exec arc-kind-control-plane grep -qF '${oidc_issuer_url}' /etc/kubernetes/manifests/kube-apiserver.yaml || \
-  sudo docker exec arc-kind-control-plane sed -i \
-    's#--service-account-issuer=https://kubernetes.default.svc.cluster.local#--service-account-issuer=${oidc_issuer_url}\n    - --service-account-issuer=https://kubernetes.default.svc.cluster.local#' \
-    /etc/kubernetes/manifests/kube-apiserver.yaml
-
-for i in $(seq 1 30); do
-  kubectl get pods -n kube-system -l component=kube-apiserver --no-headers 2>/dev/null | grep -q '1/1.*Running' && break
-  sleep 5
-done
-
-# The Arc agent (installed by install_agent.py during VM bootstrap, before
-# this patch) already minted tokens using the old default issuer. Restart it
-# so the workload identity webhook and agents pick up the new issuer.
-kubectl rollout restart deployment -n azure-arc
-kubectl rollout restart deployment -n arc-workload-identity
