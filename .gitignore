@@ -6,9 +6,18 @@
 *.tfstate.*
 *.tfstate.backup
 
+# Terraform plan files
+tfplan
+*.tfplan
+
 # Crash log files
 crash.log
 crash.*.log
+
+# Local Terraform and Armstrong diagnostics
+log.txt
+traces/
+armstrong_reports_*/
 
 # Override files (usually local-only)
 override.tf

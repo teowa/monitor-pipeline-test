@@ -15,11 +15,11 @@ Terraform creates an AKS cluster with OIDC and workload identity enabled, connec
 - An `azurerm_monitor_data_collection_endpoint` resource.
 - Multiple `azurerm_monitor_data_collection_rule` resources.
 - Custom Log Analytics tables via `azapi_resource`.
-- An `azapi_resource` for `Microsoft.Monitor/pipelineGroups@2026-04-01`.
+- An `azapi_resource` for `Microsoft.Monitor/pipelineGroups@2026-04-01`, followed by an `azapi_update_resource` that exercises the in-place update cases from `TestAccMonitorPipelineGroup_update`.
 
 ## Prerequisites
 
-The Terraform host must have `az`, `kubectl`, and Python 3 installed. Azure CLI must be authenticated to the same subscription used by Terraform. The host also needs outbound access to Azure, the Kubernetes API server, and the Arc Helm registry during `terraform apply`.
+The Terraform host must have `az`, `kubectl`, and Python 3 installed. Azure CLI must be authenticated to the same tenant used by Terraform and able to run `az ad sp show`; Terraform itself can use separate service-principal credentials without Microsoft Graph read permissions. The host also needs outbound access to Azure, the Kubernetes API server, and the Arc Helm registry during `terraform apply`.
 
 Two Terraform inputs define the deployment names and region, both with defaults in [main.tf](main.tf):
 
@@ -37,3 +37,29 @@ terraform apply
 ```
 
 Override `resource_name_prefix` or `location` with `-var` flags if the defaults don't suit your environment, e.g. `terraform apply -var="resource_name_prefix=my-pipeline" -var="location=westus2"`.
+
+## Removal probes
+
+After the normal apply, `removal_probe` can send an isolated update for one field:
+
+```bash
+terraform apply -refresh=false \
+	-var="removal_probe=pipelines" \
+	-var="removal_probe_method=patch" \
+	-target=azapi_resource_action.removal_probe_patch
+```
+
+Supported values include `tags_empty`, `tags_one`, `tags_null`, `constraints`, `exporters`, `processors`, `receivers`, `pipelines`, `pipelines_empty`, and `tls_configurations`. `removal_probe_method` accepts `put` or `patch`; use `patch` to match the AzureRM provider's update API. Set `removal_probe` back to `none` after a probe.
+
+Observed with API version `2026-04-01`:
+
+| Request | Result |
+| --- | --- |
+| PUT with `{ tags = {} }` or a reduced tag map | `Succeeded`, but omitted keys are retained after more than one minute. |
+| PUT with a removed tag key set to `null` | `400 InvalidNullTagValue`. |
+| PATCH reducing tags from three keys to one | `Succeeded`; omitted keys are removed immediately and remain removed after more than one minute. |
+| PATCH with placement constraints set to `[]` | `Succeeded`; constraints are removed. |
+| Partial PATCH containing only `service.pipelines` | `400` with `MissingExporterReference`, `MissingProcessorReference`, and `MissingReceiverReference`; the API validates references against the submitted update graph. |
+| PATCH with a complete consistent graph and an exporter, processor, receiver, service pipeline, or TLS configuration omitted | `Succeeded`; the omitted member is removed and the operator reaches `Succeeded`. |
+
+`azapi_update_resource` sends PUT for this resource, while the generated AzureRM client and portal use PATCH. Removal conclusions must therefore be based on the PATCH probes. Component deletion is supported in place, provided the PATCH includes a complete internally consistent graph for all cross-referenced collections.

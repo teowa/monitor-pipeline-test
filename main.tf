@@ -17,21 +17,10 @@ terraform {
       version = "~> 4.79"
     }
 
-    azuread = {
-      source  = "hashicorp/azuread"
-      version = "~> 3.0"
-    }
-
     random = {
       source  = "hashicorp/random"
       version = "~> 3.6"
     }
-
-    null = {
-      source  = "hashicorp/null"
-      version = "~> 3.2"
-    }
-
   }
 }
 
@@ -61,14 +50,6 @@ resource "random_string" "resource_suffix" {
 
 data "azurerm_client_config" "current" {}
 
-# Object ID of the Custom Locations RP service principal in this tenant. Used to
-# grant the Microsoft.ExtendedLocation RP permission to manage namespaces on the
-# cluster (the `--custom-locations-oid` that `az connectedk8s connect` sets).
-# bc313c14-388c-4e7d-a58e-70017303ee3b is the fixed Custom Locations RP app ID.
-data "azuread_service_principal" "custom_locations" {
-  client_id = "bc313c14-388c-4e7d-a58e-70017303ee3b"
-}
-
 resource "azurerm_resource_group" "this" {
   name     = "rg-${local.resource_name}"
   location = var.location
@@ -89,6 +70,7 @@ locals {
       table_name  = "MyTableRawData_CL"
       columns = [
         { name = "Body", dcr_type = "string", table_type = "string" },
+        { name = "BodyUpdated", dcr_type = "string", table_type = "string" },
         { name = "SeverityText", dcr_type = "string", table_type = "string" },
         { name = "TimeGenerated", dcr_type = "datetime", table_type = "dateTime" },
       ]
@@ -103,6 +85,8 @@ locals {
         { name = "TimeGenerated", dcr_type = "datetime", table_type = "dateTime" },
         { name = "ResourceColumnUpd", dcr_type = "string", table_type = "string" },
         { name = "ScopeColumnUpd", dcr_type = "string", table_type = "string" },
+        { name = "ResourceColumnUpdV2", dcr_type = "string", table_type = "string" },
+        { name = "ScopeColumnUpdV2", dcr_type = "string", table_type = "string" },
       ]
     }
     custom_cef_table = {
@@ -176,7 +160,7 @@ resource "azurerm_kubernetes_cluster" "this" {
 
   default_node_pool {
     name       = "system"
-    node_count = 1
+    node_count = 2
     vm_size    = "Standard_D4s_v3"
   }
 
@@ -257,7 +241,7 @@ resource "azapi_resource" "this" {
   }
 
   provisioner "local-exec" {
-    command = "python3 ${path.module}/scripts/install_agent.py --subscriptionId ${data.azurerm_client_config.current.subscription_id} --resourceGroupName ${azurerm_resource_group.this.name} --clusterName ${local.arc_cluster_name} --location ${azurerm_resource_group.this.location} --tenantId ${data.azurerm_client_config.current.tenant_id} --privatePemEnvironmentVariable ARC_PRIVATE_PEM --customLocationsOid ${data.azuread_service_principal.custom_locations.object_id}"
+    command = "python3 ${path.module}/scripts/install_agent.py --subscriptionId ${data.azurerm_client_config.current.subscription_id} --resourceGroupName ${azurerm_resource_group.this.name} --clusterName ${local.arc_cluster_name} --location ${azurerm_resource_group.this.location} --tenantId ${data.azurerm_client_config.current.tenant_id} --privatePemEnvironmentVariable ARC_PRIVATE_PEM --customLocationsOid $(az ad sp show --id bc313c14-388c-4e7d-a58e-70017303ee3b --query id --output tsv)"
 
     environment = {
       KUBECONFIG      = local.kubeconfig_path
@@ -448,35 +432,50 @@ resource "tls_self_signed_cert" "server_tls" {
 
 # Creates the Kubernetes prerequisites the pipeline group's tlsConfigurations
 # and akv-mtls-config need once the pipeline and SSE extensions exist.
-resource "null_resource" "cluster_secrets" {
-  triggers = {
-    cluster_id = azurerm_kubernetes_cluster.this.id
+resource "terraform_data" "cluster_secrets" {
+  triggers_replace = {
+    cluster_id            = azurerm_kubernetes_cluster.this.id
+    prerequisites_version = "6"
   }
 
   provisioner "local-exec" {
     command = <<-EOT
       set -e
+      bash ${path.module}/scripts/configure_cluster_prereqs.sh.tftpl
+      kubectl label nodes --all high-memory=true node-type=dedicated --overwrite
       kubectl wait --for=condition=Ready certificate/arc-amp-root-ca -n cert-manager --timeout=180s
       kubectl wait --for=condition=Ready certificate/arc-amp-client-root-ca -n cert-manager --timeout=180s
       for pair in 'arc-amp-root-ca arc-amp-root-ca-current' 'arc-amp-client-root-ca arc-amp-client-root-ca-current'; do
         set -- $pair
         kubectl get secret -n cert-manager "$1" -o json | python3 -c "import json,sys; data=json.load(sys.stdin); data['metadata']={'name':'$2','namespace':'cert-manager'}; print(json.dumps(data))" | kubectl apply -f -
+        kubectl label secret -n cert-manager "$2" microsoft-certmanagement.clusterextensions.azure.com/ac-rotation-active="$1" --overwrite
       done
+      kubectl wait --for=condition=Synced bundle/arc-amp-client-trust-bundle --timeout=180s
+      kubectl wait --for=condition=Synced bundle/arc-amp-trust-bundle --timeout=180s
       kubectl create namespace "$PIPELINE_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
       kubectl create secret generic client-ca-bundle -n "$PIPELINE_NAMESPACE" --from-literal=ca.crt="$CLIENT_CA" --dry-run=client -o yaml | kubectl apply -f -
       kubectl create secret generic pipeline-tls-cert -n "$PIPELINE_NAMESPACE" --from-literal=tls.crt="$PIPELINE_TLS_CERT" --from-literal=tls.key="$PIPELINE_TLS_KEY" --dry-run=client -o yaml | kubectl apply -f -
       kubectl create secret generic server-tls-cert -n "$PIPELINE_NAMESPACE" --from-literal=tls.crt="$SERVER_TLS_CERT" --from-literal=tls.key="$SERVER_TLS_KEY" --dry-run=client -o yaml | kubectl apply -f -
+      kubectl create secret generic server-tls-key-updated -n "$PIPELINE_NAMESPACE" --from-literal=tls-updated.key="$SERVER_TLS_KEY" --dry-run=client -o yaml | kubectl apply -f -
+      kubectl create configmap server-tls-cert-updated -n "$PIPELINE_NAMESPACE" --from-literal=tls-updated.crt="$SERVER_TLS_CERT" --dry-run=client -o yaml | kubectl apply -f -
       printf '%s' "$AKVSYNC_YAML" | kubectl apply -f -
+      for secret in akv-synced-client-ca akv-synced-tls-cert; do
+        kubectl wait --for=create secret/"$secret" -n "$PIPELINE_NAMESPACE" --timeout=300s
+      done
     EOT
 
     environment = {
-      KUBECONFIG         = local.kubeconfig_path
-      PIPELINE_NAMESPACE = local.custom_location_namespace
-      CLIENT_CA          = tls_self_signed_cert.client_ca.cert_pem
-      PIPELINE_TLS_CERT  = tls_self_signed_cert.pipeline_tls.cert_pem
-      PIPELINE_TLS_KEY   = tls_private_key.pipeline_tls.private_key_pem
-      SERVER_TLS_CERT    = tls_self_signed_cert.server_tls.cert_pem
-      SERVER_TLS_KEY     = tls_private_key.server_tls.private_key_pem
+      KUBECONFIG          = local.kubeconfig_path
+      PIPELINE_NAMESPACE  = local.custom_location_namespace
+      CLIENT_CA           = tls_self_signed_cert.client_ca.cert_pem
+      PIPELINE_TLS_CERT   = tls_self_signed_cert.pipeline_tls.cert_pem
+      PIPELINE_TLS_KEY    = tls_private_key.pipeline_tls.private_key_pem
+      SERVER_TLS_CERT     = tls_self_signed_cert.server_tls.cert_pem
+      SERVER_TLS_KEY      = tls_private_key.server_tls.private_key_pem
+      RESOURCE_GROUP      = azurerm_resource_group.this.name
+      STORAGE_ACCOUNT     = azurerm_storage_account.pipeline.name
+      STORAGE_ACCOUNT_KEY = azurerm_storage_account.pipeline.primary_access_key
+      STORAGE_SHARE       = azurerm_storage_share.pipeline.name
       AKVSYNC_YAML = templatefile("${path.module}/scripts/akvsync.yaml.tftpl", {
         namespace            = local.custom_location_namespace
         service_account_name = local.sse_service_account
@@ -578,6 +577,19 @@ resource "azurerm_monitor_data_collection_endpoint" "this" {
   tags = local.tags
 }
 
+resource "azurerm_monitor_data_collection_endpoint" "updated" {
+  name                = substr(replace("dce-${local.resource_name}-updated", "_", "-"), 0, 63)
+  resource_group_name = azurerm_resource_group.this.name
+  location            = var.location
+  description         = "Updated logs ingestion endpoint for ${local.resource_name}"
+
+  lifecycle {
+    create_before_destroy = true
+  }
+
+  tags = local.tags
+}
+
 resource "azapi_resource" "exporters" {
   for_each = local.dcr_definitions
 
@@ -655,7 +667,7 @@ resource "azapi_resource" "pipeline_group" {
     delete = "1h"
   }
 
-  depends_on = [null_resource.cluster_secrets]
+  depends_on = [terraform_data.cluster_secrets]
 
   body = {
     extendedLocation = {
@@ -683,8 +695,8 @@ resource "azapi_resource" "pipeline_group" {
         {
           azureMonitorWorkspaceLogs = {
             api = {
-              dataCollectionEndpointUrl = azurerm_monitor_data_collection_endpoint.this.logs_ingestion_endpoint
-              dataCollectionRule        = azapi_resource.exporters["custom_table"].output.immutable_id
+              dataCollectionEndpointUrl = azurerm_monitor_data_collection_endpoint.updated.logs_ingestion_endpoint
+              dataCollectionRule        = azapi_resource.exporters["otlp_custom_table"].output.immutable_id
               schema = {
                 recordMap = [
                   { from = "body", to = "Body" },
@@ -692,7 +704,7 @@ resource "azapi_resource" "pipeline_group" {
                   { from = "time_unix_nano", to = "TimeGenerated" },
                 ]
               }
-              stream = "Custom-MyTableRawData_CL"
+              stream = "Custom-OTLPTable_CL"
             }
             persistence = {
               maxStorageUsage = 100
@@ -772,9 +784,9 @@ resource "azapi_resource" "pipeline_group" {
                   { from = "severity_text", to = "SeverityText" },
                   { from = "body", to = "Body" },
                   { from = "time_unix_nano", to = "TimeGenerated" },
-                  { from = "resource.service.name", to = "ServiceName" },
-                  { from = "SecurityLevel", to = "SecurityLevel" },
-                  { from = "CertificateSource", to = "CertificateSource" },
+                  { from = "attributes.ServiceName", to = "ServiceName" },
+                  { from = "attributes.SecurityLevel", to = "SecurityLevel" },
+                  { from = "attributes.CertificateSource", to = "CertificateSource" },
                 ]
               }
               stream = "Custom-SecureProductionLogs_CL"
@@ -1007,4 +1019,442 @@ resource "azapi_resource" "pipeline_group" {
   schema_validation_enabled = false
   ignore_casing             = false
   ignore_missing_property   = false
+
+  lifecycle {
+    ignore_changes = [body, tags]
+  }
+}
+
+resource "terraform_data" "original_pipeline_properties" {
+  input = azapi_resource.pipeline_group.body.properties
+}
+
+# Exercise the same in-place mutations as TestAccMonitorPipelineGroup_update.
+# Keeping this as a separate resource makes a single apply perform both the
+# initial create and the subsequent update against the same ARM resource ID.
+resource "azapi_update_resource" "pipeline_group" {
+  type        = "Microsoft.Monitor/pipelineGroups@2026-04-01"
+  resource_id = azapi_resource.pipeline_group.id
+
+  timeouts {
+    create = "2h"
+    update = "2h"
+  }
+
+  body = {
+    tags = {
+      environment = "staging"
+      updated     = "true"
+    }
+    properties = {
+      executionPlacement = {
+        constraints = [
+          {
+            capability = "high-memory"
+            operator   = "Exists"
+          },
+          {
+            capability = "node-type"
+            operator   = "NotIn"
+            values     = ["low-cpu", "shared"]
+          },
+        ]
+        distribution = {
+          maxInstancesPerHost = 1
+        }
+      }
+      exporters = [
+        {
+          azureMonitorWorkspaceLogs = {
+            api = {
+              dataCollectionEndpointUrl = azurerm_monitor_data_collection_endpoint.this.logs_ingestion_endpoint
+              dataCollectionRule        = azapi_resource.exporters["custom_table"].output.immutable_id
+              schema = {
+                recordMap = [
+                  { from = "body", to = "BodyUpdated" },
+                  { from = "severity_text", to = "SeverityText" },
+                  { from = "time_unix_nano", to = "TimeGenerated" },
+                ]
+              }
+              stream = "Custom-MyTableRawData_CL"
+            }
+            persistence = {
+              maxStorageUsage = 200
+              retentionPeriod = 20
+            }
+          }
+          name = "custom-table-exporter"
+          type = "AzureMonitorWorkspaceLogs"
+        },
+        {
+          azureMonitorWorkspaceLogs = {
+            api = {
+              dataCollectionEndpointUrl = azurerm_monitor_data_collection_endpoint.this.logs_ingestion_endpoint
+              dataCollectionRule        = azapi_resource.exporters["otlp_custom_table"].output.immutable_id
+              schema = {
+                recordMap = [
+                  { from = "attributes.FooColumn", to = "FooColumn" },
+                  { from = "body", to = "Body" },
+                  { from = "time_unix_nano", to = "TimeGenerated" },
+                ]
+                resourceMap = [
+                  { from = "ResourceColumn", to = "ResourceColumnUpdV2" },
+                ]
+                scopeMap = [
+                  { from = "ScopeColumn", to = "ScopeColumnUpdV2" },
+                ]
+              }
+              stream = "Custom-OTLPTable_CL"
+            }
+          }
+          name = "otlp-custom-table-exporter"
+          type = "AzureMonitorWorkspaceLogs"
+        },
+        {
+          azureMonitorWorkspaceLogs = {
+            api = {
+              dataCollectionEndpointUrl = azurerm_monitor_data_collection_endpoint.this.logs_ingestion_endpoint
+              dataCollectionRule        = azapi_resource.exporters["secure_production"].output.immutable_id
+              schema = {
+                recordMap = [
+                  { from = "severity_text", to = "SeverityText" },
+                  { from = "body", to = "Body" },
+                  { from = "time_unix_nano", to = "TimeGenerated" },
+                  { from = "attributes.ServiceName", to = "ServiceName" },
+                  { from = "attributes.SecurityLevel", to = "SecurityLevel" },
+                  { from = "attributes.CertificateSource", to = "CertificateSource" },
+                ]
+              }
+              stream = "Custom-SecureProductionLogs_CL"
+            }
+          }
+          name = "secure-production-exporter"
+          type = "AzureMonitorWorkspaceLogs"
+        },
+      ]
+      processors = [
+        {
+          batch = {
+            timeout   = 150000
+            batchSize = 4096
+          }
+          name = "batch-processor1"
+          type = "Batch"
+        },
+        {
+          name = "transform-language1"
+          transformLanguage = {
+            transformStatement = "source | extend FooColumn = 'baz'"
+          }
+          type = "TransformLanguage"
+        },
+        {
+          name = "microsoft-syslog-transform1"
+          type = "MicrosoftSyslog"
+        },
+      ]
+      receivers = [
+        {
+          name = "syslog-receiver-udp"
+          syslog = {
+            allowSkipPriHeader = false
+            allowedFormats     = ["syslogRfc3164"]
+            endpoint           = "0.0.0.0:1514"
+            transportProtocol  = "udp"
+          }
+          type = "Syslog"
+        },
+        {
+          name = "otlp-receiver-mtls"
+          otlp = {
+            endpoint = "0.0.0.0:4321"
+          }
+          tlsConfiguration = "byoc-mtls-config"
+          type             = "OTLP"
+        },
+        {
+          name = "syslog-receiver-secondary"
+          syslog = {
+            allowedFormats = ["all"]
+            endpoint       = "0.0.0.0:6514"
+          }
+          type = "Syslog"
+        },
+      ]
+      replicas = 2
+      service = {
+        persistence = {
+          persistentVolumeName = "my-pv"
+        }
+        pipelines = [
+          {
+            exporters  = ["custom-table-exporter", "otlp-custom-table-exporter"]
+            name       = "SyslogUpdatedPipeline"
+            processors = ["batch-processor1", "microsoft-syslog-transform1"]
+            receivers  = ["syslog-receiver-udp", "syslog-receiver-secondary"]
+            type       = "Logs"
+          },
+          {
+            exporters  = ["otlp-custom-table-exporter"]
+            name       = "OTLPUpdatedPipeline"
+            processors = ["transform-language1"]
+            receivers  = ["otlp-receiver-mtls"]
+            type       = "Logs"
+          },
+        ]
+      }
+      tlsConfigurations = [
+        {
+          clientCa = {
+            location    = "client-ca-bundle"
+            subLocation = "ca.crt"
+            type        = "kubernetesSecret"
+          }
+          mode = "mutualTls"
+          name = "byoc-mtls-config"
+          tlsCertificate = {
+            certificate = {
+              location    = "pipeline-tls-cert"
+              subLocation = "tls.crt"
+              type        = "kubernetesSecret"
+            }
+            privateKey = {
+              location    = "pipeline-tls-cert"
+              subLocation = "tls.key"
+              type        = "kubernetesSecret"
+            }
+          }
+        },
+        {
+          clientCa = {
+            location    = "client-ca-bundle"
+            subLocation = "ca.crt"
+            type        = "kubernetesSecret"
+          }
+          mode = "mutualTls"
+          name = "server-only-tls-config"
+          tlsCertificate = {
+            certificate = {
+              location    = "server-tls-cert-updated"
+              subLocation = "tls-updated.crt"
+              type        = "kubernetesConfigMap"
+            }
+            privateKey = {
+              location    = "server-tls-key-updated"
+              subLocation = "tls-updated.key"
+              type        = "kubernetesSecret"
+            }
+          }
+        },
+      ]
+    }
+  }
+
+  ignore_casing           = false
+  ignore_missing_property = false
+
+  depends_on = [terraform_data.cluster_secrets, terraform_data.original_pipeline_properties]
+
+  lifecycle {
+    ignore_changes = [body]
+  }
+}
+
+# Restore the original create configuration after the forward update. This
+# exercises the reverse update path against the same pipeline group without
+# duplicating the complete body above.
+resource "azapi_update_resource" "pipeline_group_rollback" {
+  type        = "Microsoft.Monitor/pipelineGroups@2026-04-01"
+  resource_id = azapi_resource.pipeline_group.id
+
+  timeouts {
+    create = "2h"
+    update = "2h"
+  }
+
+  body = {
+    tags = local.tags
+    properties = merge(terraform_data.original_pipeline_properties.output, {
+      tlsConfigurations = [
+        for tls_configuration in terraform_data.original_pipeline_properties.output.tlsConfigurations :
+        merge(tls_configuration, {
+          clientCa = try(tls_configuration.clientCa, null)
+        })
+      ]
+    })
+  }
+
+  ignore_casing           = false
+  ignore_missing_property = false
+
+  depends_on = [azapi_update_resource.pipeline_group]
+}
+
+variable "removal_probe" {
+  description = "Optional one-field API removal probe."
+  type        = string
+  default     = "none"
+
+  validation {
+    condition = contains([
+      "none",
+      "tags",
+      "tags_empty",
+      "tags_one",
+      "tags_null",
+      "constraints",
+      "exporters",
+      "processors",
+      "receivers",
+      "pipelines",
+      "pipelines_empty",
+      "tls_configurations",
+    ], var.removal_probe)
+    error_message = "Unsupported removal probe."
+  }
+}
+
+variable "removal_probe_method" {
+  description = "HTTP method used by the removal probe."
+  type        = string
+  default     = "put"
+
+  validation {
+    condition     = contains(["put", "patch"], var.removal_probe_method)
+    error_message = "Removal probe method must be put or patch."
+  }
+}
+
+locals {
+  removal_probe_bodies = {
+    tags = {
+      tags = local.tags
+    }
+    tags_empty = {
+      tags = {}
+    }
+    tags_one = {
+      tags = {
+        environment = "test"
+      }
+    }
+    tags_null = {
+      tags = merge(local.tags, { updated = null })
+    }
+    constraints = {
+      properties = {
+        executionPlacement = {
+          constraints  = []
+          distribution = terraform_data.original_pipeline_properties.output.executionPlacement.distribution
+        }
+      }
+    }
+    exporters = {
+      properties = merge(terraform_data.original_pipeline_properties.output, {
+        exporters = [
+          for exporter in terraform_data.original_pipeline_properties.output.exporters : exporter
+          if exporter.name != "custom-cef-table-exporter"
+        ]
+        service = merge(terraform_data.original_pipeline_properties.output.service, {
+          pipelines = [
+            for pipeline in terraform_data.original_pipeline_properties.output.service.pipelines : pipeline
+            if pipeline.name != "SyslogCEFStandardPipeline"
+          ]
+        })
+      })
+    }
+    processors = {
+      properties = merge(terraform_data.original_pipeline_properties.output, {
+        processors = [
+          for processor in terraform_data.original_pipeline_properties.output.processors : processor
+          if processor.name != "cef-additional-transform1"
+        ]
+      })
+    }
+    receivers = {
+      properties = merge(terraform_data.original_pipeline_properties.output, {
+        receivers = [
+          for receiver in terraform_data.original_pipeline_properties.output.receivers : receiver
+          if receiver.name != "otlp-receiver-no-tls"
+        ]
+        service = merge(terraform_data.original_pipeline_properties.output.service, {
+          pipelines = [
+            for pipeline in terraform_data.original_pipeline_properties.output.service.pipelines : pipeline
+            if pipeline.name != "OTLPNoTLSPipeline"
+          ]
+        })
+      })
+    }
+    pipelines = {
+      properties = merge(terraform_data.original_pipeline_properties.output, {
+        service = merge(terraform_data.original_pipeline_properties.output.service, {
+          pipelines = [
+            for pipeline in terraform_data.original_pipeline_properties.output.service.pipelines : pipeline
+            if pipeline.name != "OTLPAkvPipeline"
+          ]
+        })
+      })
+    }
+    pipelines_empty = {
+      properties = merge(terraform_data.original_pipeline_properties.output, {
+        service = merge(terraform_data.original_pipeline_properties.output.service, {
+          pipelines = []
+        })
+      })
+    }
+    tls_configurations = {
+      properties = merge(terraform_data.original_pipeline_properties.output, {
+        receivers = [
+          for receiver in terraform_data.original_pipeline_properties.output.receivers : receiver
+          if receiver.name != "otlp-receiver-no-tls"
+        ]
+        service = merge(terraform_data.original_pipeline_properties.output.service, {
+          pipelines = [
+            for pipeline in terraform_data.original_pipeline_properties.output.service.pipelines : pipeline
+            if pipeline.name != "OTLPNoTLSPipeline"
+          ]
+        })
+        tlsConfigurations = [
+          for tls_configuration in terraform_data.original_pipeline_properties.output.tlsConfigurations : tls_configuration
+          if tls_configuration.name != "dev-disabled-tls"
+        ]
+      })
+    }
+  }
+}
+
+resource "azapi_update_resource" "removal_probe" {
+  count = var.removal_probe == "none" || var.removal_probe_method != "put" ? 0 : 1
+
+  type        = "Microsoft.Monitor/pipelineGroups@2026-04-01"
+  resource_id = azapi_resource.pipeline_group.id
+  body        = local.removal_probe_bodies[var.removal_probe]
+
+  timeouts {
+    create = "2h"
+    update = "2h"
+  }
+
+  ignore_casing           = false
+  ignore_missing_property = false
+
+  depends_on = [azapi_update_resource.pipeline_group_rollback]
+}
+
+resource "azapi_resource_action" "removal_probe_patch" {
+  count = var.removal_probe == "none" || var.removal_probe_method != "patch" ? 0 : 1
+
+  type        = "Microsoft.Monitor/pipelineGroups@2026-04-01"
+  resource_id = azapi_resource.pipeline_group.id
+  action      = ""
+  method      = "PATCH"
+  body        = local.removal_probe_bodies[var.removal_probe]
+
+  response_export_values = ["*"]
+
+  timeouts {
+    create = "2h"
+  }
+
+  depends_on = [azapi_update_resource.pipeline_group_rollback]
 }
